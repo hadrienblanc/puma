@@ -29,10 +29,6 @@ class TestIntegrationSSL < TestIntegration
     @tcp_port = @bind_port
   end
 
-  def control_tcp_port
-    @control_tcp_port ||= UniquePort.call
-  end
-
   def with_server(config)
     cli_server "-t1:1", config: config, no_bind: true
 
@@ -67,7 +63,7 @@ class TestIntegrationSSL < TestIntegration
         }
       end
 
-      activate_control_app 'tcp://#{HOST}:#{control_tcp_port}', { auth_token: '#{TOKEN}' }
+      #{set_pumactl_config}
 
       app do |env|
         [200, {}, [env['rack.url_scheme']]]
@@ -120,13 +116,7 @@ class TestIntegrationSSL < TestIntegration
         c.cert = ::OpenSSL::X509::Certificate.new client_cert
         c.key  = ::OpenSSL::PKey::RSA.new File.read(key)
         c.verify_mode = ::OpenSSL::SSL::VERIFY_PEER
-        if tls1_2
-          if c.respond_to? :max_version=
-            c.max_version = :TLS1_2
-          else
-            c.ssl_version = :TLSv1_2
-          end
-        end
+        c.max_version = :TLS1_2 if tls1_2
       }
 
     assert_equal client_cert, body
@@ -189,7 +179,7 @@ class TestIntegrationSSL < TestIntegration
         verify_mode: 'none'
       }
 
-      activate_control_app 'tcp://#{HOST}:#{control_tcp_port}', { auth_token: '#{TOKEN}' }
+      #{set_pumactl_config}
 
       app do |env|
         [200, {}, [env['rack.url_scheme']]]
@@ -213,7 +203,7 @@ class TestIntegrationSSL < TestIntegration
       require 'localhost'
       ssl_bind '#{HOST}', '#{bind_port}'
 
-      activate_control_app 'tcp://#{HOST}:#{control_tcp_port}', { auth_token: '#{TOKEN}' }
+      #{set_pumactl_config}
 
       app do |env|
         [200, {}, [env['rack.url_scheme']]]
@@ -248,7 +238,7 @@ class TestIntegrationSSL < TestIntegration
         key_password_command: key_command
       }
 
-      activate_control_app 'tcp://#{HOST}:#{control_tcp_port}', { auth_token: '#{TOKEN}' }
+      #{set_pumactl_config}
 
       app do |env|
         [200, {}, [env['rack.url_scheme']]]
@@ -283,7 +273,7 @@ class TestIntegrationSSL < TestIntegration
         key_password_command: key_command
       }
 
-      activate_control_app 'tcp://#{HOST}:#{control_tcp_port}', { auth_token: '#{TOKEN}' }
+      #{set_pumactl_config}
 
       app do |env|
         [200, {}, [env['rack.url_scheme']]]

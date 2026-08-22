@@ -55,13 +55,13 @@ class TestIntegrationCluster < TestIntegration
   def test_pre_existing_unix
     skip_unless :unix
 
-    File.open(@bind_path, mode: 'wb') { |f| f.puts 'pre existing' }
+    File.binwrite bind_path, 'pre existing'
 
     cli_server "-w #{workers} -q test/rackup/sleep_step.ru", unix: :unix
 
     stop_server
 
-    assert File.exist?(@bind_path)
+    assert File.exist?(@bind_path), 'Unix socket file should exist'
 
   ensure
     if UNIX_SKT_EXIST
@@ -72,7 +72,7 @@ class TestIntegrationCluster < TestIntegration
   def test_pre_existing_unix_stop_after_restart
     skip_unless :unix
 
-    File.open(@bind_path, mode: 'wb') { |f| f.puts 'pre existing' }
+    File.binwrite bind_path, 'pre existing'
 
     cli_server "-w #{workers} -q test/rackup/sleep_step.ru", unix: :unix, config: "preload_app! false"
     connection = connect(nil, unix: true)
@@ -232,10 +232,9 @@ class TestIntegrationCluster < TestIntegration
   def test_worker_check_interval
     # iso8601 2022-12-14T00:05:49Z
     re_8601 = /\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\z/
-    @control_tcp_port = UniquePort.call
     worker_check_interval = 1
 
-    cli_server "-w 1 -t 1:1 --control-url tcp://#{HOST}:#{@control_tcp_port} --control-token #{TOKEN} test/rackup/hello.ru", config: "worker_check_interval #{worker_check_interval}"
+    cli_server "-w 1 -t 1:1 #{set_pumactl_args} test/rackup/hello.ru", config: "worker_check_interval #{worker_check_interval}"
 
     sleep worker_check_interval + 1
     checkin_1 = get_stats["worker_status"].first["last_checkin"]
@@ -287,12 +286,34 @@ class TestIntegrationCluster < TestIntegration
     end
   end
 
-  def test_queue_results_disabled
+  def test_queue_requests_disabled
     cli_server "-w #{workers} test/rackup/hello.ru", config: "queue_requests false"
 
     get_worker_pids # wait for workers to boot
 
     fast_connect
+    assert true
+  end
+
+  def test_queue_requests_disabled_does_not_pin_new_requests_to_busy_worker
+    cli_server "-w #{workers} -t 1:1 test/rackup/sleep_pid.ru", config: "queue_requests false"
+
+    get_worker_pids # wait for workers to boot
+
+    slow = Thread.new { read_body(fast_connect("sleep2"), 5).split.last.to_i }
+    sleep 0.5
+
+    mutex = Mutex.new
+    fast_pids = []
+    Array.new(8) do
+      Thread.new do
+        pid = read_body(fast_connect("sleep0"), 3).split.last.to_i
+        mutex.synchronize { fast_pids << pid }
+      end
+    end.each(&:join)
+
+    assert_equal 1, fast_pids.uniq.size
+    refute_equal slow.value, fast_pids.first
   end
 
   def test_worker_index_is_with_in_options_limit
@@ -408,8 +429,7 @@ class TestIntegrationCluster < TestIntegration
 
     get_worker_pids 1, worker_count
 
-    # below is so all of @server_log isn't simply output on failure
-    refute @server_log[/.*Terminating timed out worker.*/]
+    refute_includes @server_log, 'Terminating timed out worker.'
   end
 
   def test_refork_phased_restart_with_fork_worker_and_high_worker_count
@@ -431,7 +451,37 @@ class TestIntegrationCluster < TestIntegration
 
     get_worker_pids 1, worker_count - 1
 
-    # below is so all of @server_log isn't simply output on failure
+    refute @server_log[/.*Terminating timed out worker.*/]
+  end
+
+  def test_phased_restart_with_fork_worker_worker_order
+    worker_count = 3
+
+    cli_server "test/rackup/hello.ru", config: <<~CONFIG
+      fork_worker
+      worker_check_interval 1
+      # lower worker timeout from default (60) to avoid test timeout
+      worker_timeout 2
+      # to simulate worker 0 timeout, total boot time for all workers
+      # needs to exceed single worker timeout
+      workers #{worker_count}
+      preload_app! false
+    CONFIG
+
+    get_worker_pids 0, worker_count
+
+    worker_0_pid = @server_log[/Worker 0 \(PID: (\d+)\) booted/, 1].to_i
+    Process.kill :TERM, worker_0_pid
+
+    assert wait_for_server_to_match(/Worker 0 \(PID: \d+\) booted in [.0-9]+s, phase: 0/)
+
+    Process.kill :USR1, @pid
+
+    get_worker_pids 1, worker_count
+
+    phase_1_indexes = @server_log.scan(/Worker (\d+) \(PID: \d+\) booted in [.0-9]+s, phase: 1/).flatten.map(&:to_i)
+    assert_equal 0, phase_1_indexes.first
+
     refute @server_log[/.*Terminating timed out worker.*/]
   end
 
@@ -440,6 +490,13 @@ class TestIntegrationCluster < TestIntegration
     reply = read_body(connect)
 
     assert_equal reply, "embedded app"
+  end
+
+  def test_prune_bundler_preserves_bundle_env_vars
+    cli_server "-w #{workers} --prune-bundler test/rackup/bundle_without.ru",
+      env: { 'BUNDLE_WITHOUT' => 'development:test' }
+
+    assert_equal 'development:test', read_body(connect)
   end
 
   def test_load_path_includes_extra_deps
@@ -471,9 +528,7 @@ class TestIntegrationCluster < TestIntegration
   end
 
   def test_nio4r_gem_not_required_in_master_process_when_using_control_server
-    @control_tcp_port = UniquePort.call
-    control_opts = "--control-url tcp://#{HOST}:#{@control_tcp_port} --control-token #{TOKEN}"
-    cli_server "-w #{workers} #{control_opts} -C test/config/prune_bundler_print_nio_defined.rb test/rackup/hello.ru"
+    cli_server "-w #{workers} #{set_pumactl_args} -C test/config/prune_bundler_print_nio_defined.rb test/rackup/hello.ru"
 
     assert wait_for_server_to_include('Starting control server')
 
@@ -692,19 +747,19 @@ class TestIntegrationCluster < TestIntegration
     replies = []
     mutex = Mutex.new
     div   = 10
-
-    refused = thread_run_refused unix: unix
+    start_time = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
     41.times.each do |i|
       if i == 10
         threads << Thread.new do
-          sleep i.to_f/div
+          delay = start_time + (i.to_f / div) - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          sleep delay if delay > 0
           Process.kill :TERM, @pid
           mutex.synchronize { replies[i] = :term_sent }
         end
       else
         threads << Thread.new do
-          thread_run_step replies, i.to_f/div, 1, i, mutex, refused, unix: unix
+          thread_run_step replies, start_time, i.to_f / div, 1, i, mutex, unix: unix
         end
       end
     end
@@ -830,9 +885,12 @@ class TestIntegrationCluster < TestIntegration
   end
 
   # used in loop to create several 'requests'
-  def thread_run_step(replies, delay, sleep_time, step, mutex, refused, unix: false)
+  def thread_run_step(replies, start_time, delay, sleep_time, step, mutex, unix: false)
+    refused = thread_run_refused unix: unix
     begin
-      sleep delay
+      sleep_until = start_time + delay
+      sleep_time_left = sleep_until - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      sleep sleep_time_left if sleep_time_left > 0
       s = connect "sleep#{sleep_time}-#{step}", unix: unix
       body = read_body(s, 20)
       if body[/\ASlept /]

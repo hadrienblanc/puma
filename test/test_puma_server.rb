@@ -2,6 +2,7 @@
 
 require_relative "helper"
 require_relative "helpers/test_puma/puma_socket"
+require_relative "helpers/test_puma/shutdown_requests"
 require "puma/events"
 require "puma/server"
 require "nio"
@@ -17,6 +18,7 @@ class TestPumaServer < PumaTest
 
   include TestPuma
   include TestPuma::PumaSocket
+  include TestPuma::ShutdownRequests
 
   STATUS_CODES = ::Puma::HTTP_STATUS_CODES
 
@@ -33,7 +35,6 @@ class TestPumaServer < PumaTest
 
   def teardown
     @server.stop(true)
-    # Errno::EBADF raised on macOS
   end
 
   def server_run(**options, &block)
@@ -44,6 +45,17 @@ class TestPumaServer < PumaTest
     @server.run
   ensure
     @pool = @server.instance_variable_get(:@thread_pool)
+  end
+
+  def test_allow_underscore_headers_defaults_to_true_when_option_is_absent
+    defaults = Puma::Configuration::DEFAULTS.dup
+    defaults.delete(:allow_underscore_headers)
+    options = Puma::UserFileDefaultOptions.new({log_writer: @log_writer}, defaults)
+    server = Puma::Server.new @app, @events, options
+
+    assert_equal true, server.instance_variable_get(:@allow_underscore_headers)
+  ensure
+    server&.stop(true)
   end
 
   def test_http10_req_to_http10_resp
@@ -62,54 +74,6 @@ class TestPumaServer < PumaTest
     response = send_http_read_response GET_11
     assert_equal "HTTP/1.1 200 OK", response.status
     assert_equal "HTTP/1.1"       , response.body
-  end
-
-  def test_normalize_host_header_missing
-    server_run do |env|
-      [200, {}, [env["SERVER_NAME"], "\n", env["SERVER_PORT"]]]
-    end
-
-    body = send_http_read_resp_body GET_10
-    assert_equal "localhost\n80", body
-  end
-
-  def test_normalize_host_header_hostname
-    server_run do |env|
-      [200, {}, [env["SERVER_NAME"], "\n", env["SERVER_PORT"]]]
-    end
-
-    body = send_http_read_resp_body "GET / HTTP/1.0\r\nHost: example.com:456\r\n\r\n"
-    assert_equal "example.com\n456", body
-
-    body = send_http_read_resp_body "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n"
-    assert_equal "example.com\n80", body
-  end
-
-  def test_normalize_host_header_ipv4
-    server_run do |env|
-      [200, {}, [env["SERVER_NAME"], "\n", env["SERVER_PORT"]]]
-    end
-
-    body = send_http_read_resp_body "GET / HTTP/1.0\r\nHost: 123.123.123.123:456\r\n\r\n"
-    assert_equal "123.123.123.123\n456", body
-
-    body = send_http_read_resp_body "GET / HTTP/1.0\r\nHost: 123.123.123.123\r\n\r\n"
-    assert_equal "123.123.123.123\n80", body
-  end
-
-  def test_normalize_host_header_ipv6
-    server_run do |env|
-      [200, {}, [env["SERVER_NAME"], "\n", env["SERVER_PORT"]]]
-    end
-
-    body = send_http_read_resp_body "GET / HTTP/1.0\r\nHost: [::ffff:127.0.0.1]:9292\r\n\r\n"
-    assert_equal "[::ffff:127.0.0.1]\n9292", body
-
-    body = send_http_read_resp_body "GET / HTTP/1.0\r\nHost: [::1]:9292\r\n\r\n"
-    assert_equal "[::1]\n9292", body
-
-    body = send_http_read_resp_body "GET / HTTP/1.0\r\nHost: [::1]\r\n\r\n"
-    assert_equal "[::1]\n80", body
   end
 
   def test_streaming_body
@@ -298,54 +262,6 @@ class TestPumaServer < PumaTest
     assert_equal giant.bytesize, body.bytesize
   end
 
-  def test_respect_x_forwarded_proto
-    env = {}
-    env['HOST'] = "example.com"
-    env['HTTP_X_FORWARDED_PROTO'] = "https,http"
-
-    assert_equal "443", @server.default_server_port(env)
-  end
-
-  def test_respect_x_forwarded_ssl_on
-    env = {}
-    env['HOST'] = 'example.com'
-    env['HTTP_X_FORWARDED_SSL'] = 'on'
-
-    assert_equal "443", @server.default_server_port(env)
-  end
-
-  def test_respect_x_forwarded_scheme
-    env = {}
-    env['HOST'] = 'example.com'
-    env['HTTP_X_FORWARDED_SCHEME'] = 'https'
-
-    assert_equal '443', @server.default_server_port(env)
-  end
-
-  def test_default_server_port
-    server_run do |env|
-      [200, {}, [env['SERVER_PORT']]]
-    end
-
-    req = "GET / HTTP/1.0\r\nHost: example.com\r\n\r\n"
-
-    body = send_http_read_resp_body req
-
-    assert_equal "80", body
-  end
-
-  def test_default_server_port_respects_x_forwarded_proto
-    server_run do |env|
-      [200, {}, [env['SERVER_PORT']]]
-    end
-
-    req = "GET / HTTP/1.0\r\nHost: example.com\r\nx-forwarded-proto: https,http\r\n\r\n"
-
-    body = send_http_read_resp_body req
-
-    assert_equal "443", body
-  end
-
   def test_HEAD_has_no_body
     server_run { [200, {"Foo" => "Bar"}, ["hello"]] }
 
@@ -371,7 +287,7 @@ class TestPumaServer < PumaTest
 
     data = send_http_read_all(
       "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n" \
-      "GET / HTTP/1.1\r\nConnection: close\r\n\r\n"
+      "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\n\r\n"
     )
 
     assert_equal(
@@ -390,7 +306,7 @@ class TestPumaServer < PumaTest
 
     data = send_http_read_all(
       "GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\na" \
-      "GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n"
+      "GET / HTTP/1.1\r\nHost: test.com\r\nContent-Length: 0\r\n\r\n"
     )
 
     assert_equal(
@@ -406,8 +322,8 @@ class TestPumaServer < PumaTest
     }
 
     socket = send_http(
-      "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n" \
-      "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ngood\r\n3\r\nbye\r\n0\r\n\r\n"
+      "GET / HTTP/1.1\r\nHost: test.com\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n" \
+      "GET / HTTP/1.1\r\nHost: test.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ngood\r\n3\r\nbye\r\n0\r\n\r\n"
     )
 
     sleep 0.05 # let both requests be processed?
@@ -419,7 +335,7 @@ class TestPumaServer < PumaTest
       "HTTP/1.1 200 OK\r\ncontent-length: 7\r\n\r\ngoodbye", data
     )
 
-    socket << "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nH\r\n4\r\nello\r\n0\r\n\r\n"
+    socket << "GET / HTTP/1.1\r\nHost: test.com\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nH\r\n4\r\nello\r\n0\r\n\r\n"
 
     response = socket.read_response
 
@@ -501,16 +417,16 @@ class TestPumaServer < PumaTest
   end
 
   def test_http_11_keep_alive_with_large_payload
-    server_run(http_content_length_limit: 10) { [204, {}, []] }
+    server_run(http_content_length_limit: 10, environment: :production) { [204, {}, []] }
 
-    socket = send_http "GET / HTTP/1.1\r\nConnection: Keep-Alive\r\nContent-Length: 17\r\n\r\n"
+    socket = send_http "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: Keep-Alive\r\nContent-Length: 17\r\n\r\n"
     socket << "hello world foo bar"
 
     response = socket.read_response
 
     # Content Too Large
     assert_equal "HTTP/1.1 413 #{STATUS_CODES[413]}", response.status
-    assert_equal ["content-length: 17"], response.headers
+    assert_equal ["connection: close", "content-length: 17"], response.headers
   end
 
   def test_GET_with_no_body_has_sane_chunking
@@ -665,7 +581,7 @@ class TestPumaServer < PumaTest
   def test_custom_http_codes_11
     server_run { [449, {}, [""]] }
 
-    response = send_http_read_response "GET / HTTP/1.1\r\nConnection: close\r\n\r\n"
+    response = send_http_read_response "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\n\r\n"
 
     assert_equal "HTTP/1.1 449 CUSTOM\r\nconnection: close\r\ncontent-length: 0\r\n\r\n", response
   end
@@ -869,7 +785,7 @@ class TestPumaServer < PumaTest
   def test_http_11_keep_alive_with_body
     server_run { [200, {"Content-Type" => "plain/text"}, ["hello\n"]] }
 
-    req  = "GET / HTTP/1.1\r\nConnection: Keep-Alive\r\n\r\n"
+    req  = "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: Keep-Alive\r\n\r\n"
     response = send_http_read_response req
 
     assert_equal ["content-type: plain/text", "content-length: 6"], response.headers
@@ -879,7 +795,7 @@ class TestPumaServer < PumaTest
   def test_http_11_close_with_body
     server_run { [200, {"Content-Type" => "plain/text"}, ["hello"]] }
 
-    response = send_http_read_response "GET / HTTP/1.1\r\nConnection: close\r\n\r\n"
+    response = send_http_read_response "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\n\r\n"
 
     assert_equal "HTTP/1.1 200 OK\r\ncontent-type: plain/text\r\nconnection: close\r\ncontent-length: 5\r\n\r\nhello", response
   end
@@ -887,7 +803,7 @@ class TestPumaServer < PumaTest
   def test_http_11_keep_alive_without_body
     server_run { [204, {}, []] }
 
-    response = send_http_read_response "GET / HTTP/1.1\r\nConnection: Keep-Alive\r\n\r\n"
+    response = send_http_read_response "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: Keep-Alive\r\n\r\n"
 
     # No Content
     assert_equal "HTTP/1.1 204 #{STATUS_CODES[204]}", response.status
@@ -896,7 +812,7 @@ class TestPumaServer < PumaTest
   def test_http_11_close_without_body
     server_run { [204, {}, []] }
 
-    req = "GET / HTTP/1.1\r\nConnection: close\r\n\r\n"
+    req = "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\n\r\n"
     response = send_http_read_response req
 
     # No Content
@@ -907,7 +823,7 @@ class TestPumaServer < PumaTest
   def test_http_11_enable_keep_alives_by_default
     server_run(enable_keep_alives: true) { [200, {"Content-Type" => "plain/text"}, ["hello\n"]] }
 
-    req  = "GET / HTTP/1.1\r\n\r\n"
+    req  = "GET / HTTP/1.1\r\nHost: test.com\r\n\r\n"
     response = send_http_read_response req
 
     # No "connection: close" header.
@@ -917,7 +833,7 @@ class TestPumaServer < PumaTest
   def test_http_11_enable_keep_alives_true
     server_run(enable_keep_alives: true) { [200, {"Content-Type" => "plain/text"}, ["hello\n"]] }
 
-    req  = "GET / HTTP/1.1\r\n\r\n"
+    req  = "GET / HTTP/1.1\r\nHost: test.com\r\n\r\n"
     response = send_http_read_response req
 
     # No "connection: close" header.
@@ -928,7 +844,7 @@ class TestPumaServer < PumaTest
   def test_http_11_enable_keep_alives_false
     server_run(enable_keep_alives: false) { [200, {"Content-Type" => "plain/text"}, ["hello\n"]] }
 
-    req  = "GET / HTTP/1.1\r\n\r\n"
+    req  = "GET / HTTP/1.1\r\nHost: test.com\r\n\r\n"
     response = send_http_read_response req
 
     # Assert the "connection: close" header is present with keep-alives disabled.
@@ -977,7 +893,7 @@ class TestPumaServer < PumaTest
     server_run { [200, {}, [""]] }
 
     # two requests must be read
-    response = send_http_read_all "GET / HTTP/1.1\r\nConnection: close\r\nExpect: 100-continue\r\n\r\n"
+    response = send_http_read_all "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nExpect: 100-continue\r\n\r\n"
 
     assert_equal "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n", response
   end
@@ -993,7 +909,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    response = send_http_read_response "GET / HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: gzip,chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
+    response = send_http_read_response "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nTransfer-Encoding: gzip,chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
 
     assert_equal "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n", response
     assert_equal "hello", body
@@ -1016,7 +932,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    chunked_req = "GET / HTTP/1.1\r\nTransfer-Encoding: gzip,chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
+    chunked_req = "GET / HTTP/1.1\r\nHost: test.com\r\nTransfer-Encoding: gzip,chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
 
     skt = send_http chunked_req
 
@@ -1050,7 +966,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    header = "GET / HTTP/1.1\r\nConnection: close\r\nContent-Length: 200\r\nTransfer-Encoding: chunked\r\n\r\n"
+    header = "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nContent-Length: 200\r\nTransfer-Encoding: chunked\r\n\r\n"
 
     chunk_header_size = 6 # 4fb8\r\n
     # Current implementation reads one chunk of CHUNK_SIZE, then more chunks of size 4096.
@@ -1081,7 +997,7 @@ class TestPumaServer < PumaTest
     max_chunk_header_size = Puma::Client::MAX_CHUNK_HEADER_SIZE
 
     # send valid request except for extension_header larger than limit
-    header = "GET / HTTP/1.1\r\nConnection: close\r\nContent-Length: 200\r\nTransfer-Encoding: chunked\r\n\r\n"
+    header = "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nContent-Length: 200\r\nTransfer-Encoding: chunked\r\n\r\n"
     response = send_http_read_response "#{header}1;t=#{'x' * (max_chunk_header_size + 2)}\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
 
     assert_equal "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n", response
@@ -1096,7 +1012,7 @@ class TestPumaServer < PumaTest
     }
 
     # includes 1st chunk length
-    socket = send_http "GET / HTTP/1.1\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n1;"
+    socket = send_http "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n1;"
 
     junk = "*" * 1_024
 
@@ -1130,7 +1046,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    socket = send_http "GET / HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n"
+    socket = send_http "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n"
     sleep 1
 
     socket << "h\r\n4\r\nello\r\n0\r\n\r\n"
@@ -1151,7 +1067,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    socket = send_http "GET / HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n"
+    socket = send_http "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n"
     sleep 1
 
     socket << "4\r\nello\r\n0\r\n\r\n"
@@ -1172,7 +1088,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    socket = send_http "GET / HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r"
+    socket = send_http "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r"
     sleep 1
 
     socket << "\nh\r\n4\r\nello\r\n0\r\n\r\n"
@@ -1193,7 +1109,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    socket = send_http "GET / HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1"
+    socket = send_http "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1"
     sleep 1
 
     socket << "\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
@@ -1214,7 +1130,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    socket = send_http "GET / HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n4\r\ne"
+    socket = send_http "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n4\r\ne"
     sleep 1
 
     socket << "llo\r\n0\r\n\r\n"
@@ -1239,7 +1155,7 @@ class TestPumaServer < PumaTest
 
     chunked_body = "#{part1.size.to_s(16)}\r\n#{part1}\r\n1\r\nb\r\n0\r\n\r\n"
 
-    socket = send_http "PUT /path HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+    socket = send_http "PUT /path HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
 
     sleep 0.1
 
@@ -1265,7 +1181,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    socket = send_http "PUT /path HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r"
+    socket = send_http "PUT /path HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r"
 
     sleep 1
 
@@ -1287,7 +1203,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    socket = send_http "PUT /path HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello"
+    socket = send_http "PUT /path HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello"
 
     sleep 1
 
@@ -1319,7 +1235,7 @@ class TestPumaServer < PumaTest
     end
     req_body << "0\r\n\r\n"
 
-    header = "GET / HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+    header = "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
 
     data1 = req_body[0..7218]  # Number here is arbitrary, so that the first chunk of data ends with `40`
     data2 = req_body[7219..-1] # remaining data
@@ -1345,7 +1261,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    response = send_http_read_response "GET / HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: Chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
+    response = send_http_read_response "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nTransfer-Encoding: Chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
 
     assert_equal "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n", response
     assert_equal "hello", body
@@ -1361,7 +1277,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    response = send_http_read_response "GET / HTTP/1.1\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
+    response = send_http_read_response "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
 
     assert_equal "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", response
     assert_equal "hello", body
@@ -1377,7 +1293,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    socket = send_http "GET / HTTP/1.1\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n"
+    socket = send_http "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n"
 
     last_crlf_written = false
     last_crlf_writer = Thread.new do
@@ -1398,7 +1314,7 @@ class TestPumaServer < PumaTest
 
     last_crlf_writer.join
 
-    socket << "GET / HTTP/1.1\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ngood\r\n3\r\nbye\r\n0\r\n\r\n"
+    socket << "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ngood\r\n3\r\nbye\r\n0\r\n\r\n"
     sleep 0.1
 
     response = socket.read_response
@@ -1418,7 +1334,7 @@ class TestPumaServer < PumaTest
       [200, {}, ["Request_#{requests}"]]
     }
 
-    req = "GET / HTTP/1.1\r\nX-Forwarded-For: 127.0.0.1\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
+    req = "GET / HTTP/1.1\r\nHost: test.com\r\nX-Forwarded-For: 127.0.0.1\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
 
     expected = String.new # rubocop: disable Performance/UnfreezeString
     req_count.times do |i|
@@ -1469,7 +1385,7 @@ class TestPumaServer < PumaTest
       [200, {}, [""]]
     }
 
-    socket = send_http "GET / HTTP/1.1\r\nX-Forwarded-For: 127.0.0.1\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
+    socket = send_http "GET / HTTP/1.1\r\nHost: test.com\r\nX-Forwarded-For: 127.0.0.1\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n4\r\nello\r\n0\r\n\r\n"
 
     response = socket.read_response
 
@@ -1478,7 +1394,7 @@ class TestPumaServer < PumaTest
     assert_equal "5", content_length
     assert_equal "127.0.0.1", remote_addr
 
-    socket << "GET / HTTP/1.1\r\nX-Forwarded-For: 127.0.0.2\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ngood\r\n3\r\nbye\r\n0\r\n\r\n"
+    socket << "GET / HTTP/1.1\r\nHost: test.com\r\nX-Forwarded-For: 127.0.0.2\r\nConnection: Keep-Alive\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ngood\r\n3\r\nbye\r\n0\r\n\r\n"
     sleep 0.1
 
     response = socket.read_response
@@ -1551,7 +1467,7 @@ class TestPumaServer < PumaTest
       [204, {}, []]
     }
 
-    socket = send_http "GET / HTTP/1.1\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n"
+    socket = send_http "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nh\r\n"
     sleep 3
     socket << "4\r\nello\r\n0\r\n\r\n"
 
@@ -1623,6 +1539,77 @@ class TestPumaServer < PumaTest
     assert_equal 'fd00::1', remote_addr
   end
 
+  def test_proxy_protocol_rejects_line_without_crlf_at_max_length
+    server_run(remote_address: :proxy_protocol, remote_address_proxy_protocol: :v1) do
+      [200, {}, ["Hello"]]
+    end
+
+    socket = new_socket
+    socket << "PROXY #{'A' * (Puma::Const::PROXY_PROTOCOL_V1_MAX_LENGTH - "PROXY ".bytesize)}"
+
+    assert_raises EOFError, Errno::ECONNABORTED, Errno::ECONNRESET do
+      socket.read_response(timeout: 1)
+    end
+  end
+
+  def test_proxy_protocol_allows_non_proxy_requests_over_max_length
+    server_run(remote_address: :proxy_protocol, remote_address_proxy_protocol: :v1) do
+      [200, {}, ["Hello"]]
+    end
+
+    response = send_http_read_response "GET /#{'a' * Puma::Const::PROXY_PROTOCOL_V1_MAX_LENGTH} HTTP/1.0\r\n\r\n"
+
+    assert_equal "HTTP/1.0 200 OK", response.status
+    assert_equal "Hello", response.body
+  end
+
+  def test_proxy_protocol_ignores_embedded_proxy_line_in_http_body
+    server_run(remote_address: :proxy_protocol, remote_address_proxy_protocol: :v1) do |env|
+      body = env['rack.input'].read
+      [200, {'Content-Length' => body.bytesize.to_s}, [body]]
+    end
+
+    body = "prefix\nPROXY TCP4 1.1.1.1 2.2.2.2 3 4\r\nsuffix"
+    response = send_http_read_response "POST / HTTP/1.1\r\nHost: test.com\r\nContent-Length: #{body.bytesize}\r\n\r\n#{body}"
+
+    assert_equal "HTTP/1.1 200 OK", response.status
+    assert_equal body, response.body
+  end
+
+  def test_proxy_protocol_only_parses_first_request_on_connection
+    server_run(remote_address: :proxy_protocol, remote_address_proxy_protocol: :v1) do |env|
+      [200, {}, [env["REMOTE_ADDR"]]]
+    end
+
+    socket = send_proxy_v1_http("GET /one HTTP/1.1\r\nHost: test.com\r\n\r\n", "1.2.3.4")
+
+    response = socket.read_response
+    assert_equal "HTTP/1.1 200 OK", response.status
+    assert_equal "1.2.3.4", response.body
+
+    socket << "PROXY TCP4 127.0.0.1 127.0.0.1 10000 80\r\nGET /two HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\n\r\n"
+
+    assert_match %r{\AHTTP/1\.[01] 400 Bad Request\z}, socket.read_response.status
+  end
+
+  def test_proxy_protocol_allows_proxy_http_method_on_keep_alive
+    server_run(remote_address: :proxy_protocol, remote_address_proxy_protocol: :v1, supported_http_methods: :any) do |env|
+      [200, {}, [env["REMOTE_ADDR"]]]
+    end
+
+    socket = send_proxy_v1_http("GET /one HTTP/1.1\r\nHost: test.com\r\n\r\n", "1.2.3.4")
+
+    response = socket.read_response
+    assert_equal "HTTP/1.1 200 OK", response.status
+    assert_equal "1.2.3.4", response.body
+
+    socket << "PROXY /two HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\n\r\n"
+
+    response = socket.read_response
+    assert_equal "HTTP/1.1 200 OK", response.status
+    assert_equal "1.2.3.4", response.body
+  end
+
   # To comply with the Rack spec, we have to split header field values
   # containing newlines into multiple headers.
   def assert_does_not_allow_http_injection(app, opts = {})
@@ -1668,67 +1655,6 @@ class TestPumaServer < PumaTest
     end
   end
 
-  # Perform a server shutdown while requests are pending (one in app-server  response, one still sending client request).
-  def shutdown_requests(s1_complete: true, s1_response: nil, post: false, s2_response: nil, **options)
-    mutex = Mutex.new
-    app_finished = ConditionVariable.new
-    server_run(**options) { |env|
-      path = env['REQUEST_PATH']
-      mutex.synchronize do
-        app_finished.signal
-        app_finished.wait(mutex) if path == '/s1'
-      end
-      [204, {}, []]
-    }
-
-    pool = @server.instance_variable_get(:@thread_pool)
-
-    # Trigger potential race condition by pausing Reactor#add until shutdown begins.
-    if options.fetch(:queue_requests, true)
-      reactor = @server.instance_variable_get(:@reactor)
-      reactor.instance_variable_set(:@pool, pool)
-      reactor.extend(Module.new do
-        def add(client)
-          if client.env['REQUEST_PATH'] == '/s2'
-            Thread.pass until @pool.instance_variable_get(:@shutdown)
-          end
-          super
-        end
-      end)
-    end
-
-    s1 = nil
-    s2 = send_http post ?
-      "POST /s2 HTTP/1.1\r\nHost: test.com\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhi!" :
-      "GET /s2 HTTP/1.1\r\n"
-    mutex.synchronize do
-      s1 = send_http "GET /s1 HTTP/1.1\r\n\r\n"
-      app_finished.wait(mutex)
-      app_finished.signal if s1_complete
-    end
-    @server.stop
-    Thread.pass until pool.instance_variable_get(:@shutdown)
-
-    assert_match(s1_response, s1.read_response.status) if s1_response
-
-    # Send s2 after shutdown begins
-    s2 << "\r\n" unless s2.wait_readable(0.2)
-
-    assert s2.wait_readable(10), 'timeout waiting for  response'
-    s2_result = begin
-      s2.read_response.status
-    rescue Errno::ECONNABORTED, Errno::ECONNRESET, EOFError
-      # Some platforms raise errors instead of returning a  response/EOF when a TCP connection is aborted.
-      post ? '408' : nil
-    end
-
-    if s2_response
-      assert_match s2_response, s2_result
-    else
-      assert_nil s2_result
-    end
-  end
-
   # Shutdown should allow pending requests and app-responses to complete.
   def test_shutdown_requests
     opts = {s1_response: /204/, s2_response: /204/}
@@ -1754,18 +1680,18 @@ class TestPumaServer < PumaTest
     assert_equal "HTTP/1.1 200 OK", response.status
     assert_equal ["content-length: 0"], response.headers
 
-    socket << "GET / HTTP/1.1\r\nConnection: close\r\n\r\n"
+    socket << "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\n\r\n"
     response = socket.read_response
 
     assert_equal "HTTP/1.1 200 OK", response.status
     assert_equal ["connection: close", "content-length: 0"], response.headers
 
-    socket = send_http "GET / HTTP/1.1\r\n\r\n"
+    socket = send_http "GET / HTTP/1.1\r\nHost: test.com\r\n\r\n"
     response = socket.read_response
     assert_equal "HTTP/1.1 200 OK", response.status
     assert_equal ["content-length: 0"], response.headers
 
-    socket << "GET / HTTP/1.1\r\nConnection: close\r\n\r\n"
+    socket << "GET / HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\n\r\n"
     response = socket.read_response
     assert_equal "HTTP/1.1 200 OK", response.status
     assert_equal ["connection: close", "content-length: 0"], response.headers
@@ -1943,12 +1869,12 @@ class TestPumaServer < PumaTest
       [200, {}, [env['REMOTE_ADDR']]]
     end
 
-    body = send_http_read_resp_body "GET / HTTP/1.1\r\nX-Remote-IP: 1.2.3.4\r\n\r\n"
+    body = send_http_read_resp_body "GET / HTTP/1.1\r\nHost: test.com\r\nX-Remote-IP: 1.2.3.4\r\n\r\n"
     assert_equal '1.2.3.4', body
 
     # TODO: it would be great to test a connection from a non-localhost IP, but we can't really do that. For
     # now, at least test that it doesn't return garbage.
-    body = send_http_read_resp_body "GET / HTTP/1.1\r\n\r\n"
+    body = send_http_read_resp_body "GET / HTTP/1.1\r\nHost: test.com\r\n\r\n"
     assert_equal @host, body
   end
 
@@ -2167,7 +2093,7 @@ class TestPumaServer < PumaTest
 
     server_run(**options, &broken_app)
 
-    body = send_http_read_resp_body "GET / HTTP/1.1\r\n\r\n"
+    body = send_http_read_resp_body "GET / HTTP/1.1\r\nHost: test.com\r\n\r\n"
 
     assert_equal "something wrong happened", body
   end
@@ -2260,5 +2186,68 @@ class TestPumaServer < PumaTest
 
   def test_stats_ok_before_run
     assert_equal({max_threads: @server.max_threads, requests_count: 0}, @server.stats)
+  end
+
+  def test_update_thread_pool_min_max
+    # delay enough that 5 requests back up faster than threads finish them,
+    # so the pool spawns up to max rather than reusing the existing thread
+    @app = ->(env) do
+      sleep 0.1
+      [200, {}, [env['rack.url_scheme']]]
+    end
+
+    server_run(min_threads: 1, max_threads: 1, auto_trim_time: 1)
+
+    assert_equal 1, @server.stats[:running]
+
+    @server.update_thread_pool_min_max(min: 3, max: 3)
+
+    # By making multiple requests, we can ensure that the pool is filled up to the max.
+    req_ary = send_http_array 5
+    req_ary.map { |req| req.read_response }
+
+    assert_equal 3, @pool.max
+    assert_equal 3, @pool.min
+    assert_equal 3, @server.max_threads
+    assert_equal 3, @server.min_threads
+    assert_equal 3, @pool&.spawned
+  end
+
+  def test_update_thread_pool_min_max_warns_if_min_greater_than_max
+    server_run(min_threads: 1, max_threads: 1, auto_trim_time: 1)
+
+    @server.update_thread_pool_min_max(min: 5, max: 1)
+
+    assert_equal "`min' value cannot be greater than `max' value.\n", @log_writer.stdout.string
+    assert_equal 1, @pool.max
+    assert_equal 1, @pool.min
+    assert_equal 1, @server.max_threads
+    assert_equal 1, @server.min_threads
+    assert_equal 1, @pool&.spawned
+  end
+
+  def test_update_thread_pool_min_max_warns_if_min_less_than_zero
+    server_run(min_threads: 1, max_threads: 1, auto_trim_time: 1)
+
+    @server.update_thread_pool_min_max(min: -1, max: 5)
+
+    assert_equal "`min' value cannot be less than 0\n", @log_writer.stdout.string
+    assert_equal 1, @pool.max
+    assert_equal 1, @pool.min
+    assert_equal 1, @server.max_threads
+    assert_equal 1, @server.min_threads
+    assert_equal 1, @pool&.spawned
+  end
+
+  def test_update_thread_pool_min_max_allows_min_zero
+    server_run(min_threads: 1, max_threads: 5, auto_trim_time: 1)
+
+    @server.update_thread_pool_min_max(min: 0, max: 5)
+
+    assert_empty @log_writer.stdout.string
+    assert_equal 5, @pool.max
+    assert_equal 0, @pool.min
+    assert_equal 5, @server.max_threads
+    assert_equal 0, @server.min_threads
   end
 end

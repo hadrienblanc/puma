@@ -61,12 +61,14 @@ else
         # uses no_ssl/PumaHttp11Service.java, removes MiniSSL.java
         FileList[
           File.join(@ext_dir, "no_ssl/PumaHttp11Service.java"),
+          File.join(@ext_dir, "org/jruby/puma/EnvKey.java"),
           File.join(@ext_dir, "org/jruby/puma/Http11.java"),
           File.join(@ext_dir, "org/jruby/puma/Http11Parser.java")
         ]
       else
         FileList[
           File.join(@ext_dir, "PumaHttp11Service.java"),
+          File.join(@ext_dir, "org/jruby/puma/EnvKey.java"),
           File.join(@ext_dir, "org/jruby/puma/Http11.java"),
           File.join(@ext_dir, "org/jruby/puma/Http11Parser.java"),
           File.join(@ext_dir, "org/jruby/puma/MiniSSL.java")
@@ -97,7 +99,15 @@ Rake::TestTask.new(:test)
 if Puma.jruby?
   task :test => [:java]
 else
-  task :test => [:compile]
+  task :compile_for_test do
+    original_makeflags = ENV["MAKEFLAGS"]
+    ENV["MAKEFLAGS"] = [original_makeflags, "-s"].compact.join(" ")
+    Rake::Task[:compile].invoke
+  ensure
+    ENV["MAKEFLAGS"] = original_makeflags
+  end
+
+  task :test => [:compile_for_test]
 end
 
 task :default => [:rubocop, :test]

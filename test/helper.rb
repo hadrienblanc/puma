@@ -8,6 +8,16 @@ if ENV['GITHUB_ACTIONS'] == 'true'
   ENV['TMPDIR'] = ENV['RUNNER_TEMP']
 end
 
+if Process.respond_to?(:getrlimit)
+  soft_limit, _ = Process.getrlimit(:NOFILE)
+
+  if soft_limit < 1024
+    warn "WARNING: File descriptor limit is #{soft_limit}, which may cause test failures."
+    warn "Run 'ulimit -n 4096' to increase the limit for the current terminal session. See CONTRIBUTING.md for details."
+    warn ""
+  end
+end
+
 require "securerandom"
 
 require_relative "minitest/verbose"
@@ -69,10 +79,19 @@ def hit(uris)
 end
 
 module UniquePort
+  # below is similar to `Addrinfo.bind`, but sets `REUSEADDR` off and
+  # comments out `sock.ipv6only!`
   def self.call(host = '127.0.0.1')
-    TCPServer.open(host, 0) do |server|
-      server.connect_address.ip_port
-    end
+    addr_info = Addrinfo.tcp host, 0
+    sock = Socket.new addr_info.pfamily, :STREAM
+    # sock.ipv6only! if addr_info.ipv6?
+    sock.setsockopt :SOCKET, :REUSEADDR, 0
+    sock.bind addr_info
+    sock.connect_address.ip_port
+  rescue Exception => e
+    raise e
+  ensure
+    sock&.close unless sock&.closed?
   end
 end
 
@@ -140,6 +159,17 @@ module TestSkips
   HAS_FORK = ::Process.respond_to? :fork
   UNIX_SKT_EXIST = Object.const_defined?(:UNIXSocket) && !Puma::IS_WINDOWS
 
+  # GCC_VERSION and UBUNTU_VERSION are both integer 'major' version constants on
+  # Ubuntu/linux systems, nil for other OS's
+  if ENV['ImageOS']&.start_with?('ubuntu') || RUBY_PLATFORM.include?('linux')
+    gcc_first = %x[gcc --version].split("\n").first
+    GCC_VERSION    = gcc_first[/Ubuntu (\d{1,2})/, 1].to_i
+    UBUNTU_VERSION = gcc_first[/ubuntu\d~(\d{1,2})/, 1].to_i
+  else
+    GCC_VERSION    = nil
+    UBUNTU_VERSION = nil
+  end
+
   MSG_FORK = "Kernel.fork isn't available on #{RUBY_ENGINE} on #{RUBY_PLATFORM}"
   MSG_UNIX = "UNIXSockets aren't available on the #{RUBY_PLATFORM} platform"
   MSG_AUNIX = "Abstract UNIXSockets aren't available on the #{RUBY_PLATFORM} platform"
@@ -165,6 +195,7 @@ module TestSkips
   # optional suffix kwarg is appended to the skip message
   # optional suffix bt should generally not used
   def skip_if(*engs, suffix: '', bt: caller)
+    skip_msg = nil
     engs.each do |eng|
       skip_msg = case eng
         when :linux       then "Skipped if Linux#{suffix}"       if Puma::IS_LINUX
@@ -180,9 +211,9 @@ module TestSkips
         when :aunix       then "Skipped if abstract UNIXSocket"  if Puma.abstract_unix_socket?
         when :rack3       then "Skipped if Rack 3.x"             if Rack.release >= '3'
         when :oldwindows  then "Skipped if old Windows"          if Puma::IS_WINDOWS && RUBY_VERSION < '2.6'
-        else false
+        else nil
       end
-      skip skip_msg, bt if skip_msg
+      skip(skip_msg, bt) if skip_msg
     end
   end
 
@@ -333,5 +364,24 @@ class PumaTest < Minitest::Test # rubocop:disable Puma/TestsMustUsePumaTest
 
   def full_name
     "#{self.class.name}##{name}"
+  end
+
+
+  def with_temp_env(temp_env, del_env={}, &block)
+    original_env = {}
+
+    temp_env.transform_keys(&:to_s).each do |k, v|
+      original_env[k], ENV[k] = ENV[k], v
+    end
+
+    del_env.transform_keys(&:to_s).each { |k, v| ENV[k] = v }
+
+    yield
+  ensure
+    # Restore original values
+    original_env.each { |k, v| ENV[k] = v }
+
+    # Remove keys that were added via del_env
+    del_env.transform_keys(&:to_s).each { |k, _| ENV.delete(k) }
   end
 end

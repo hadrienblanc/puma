@@ -59,15 +59,10 @@ class TestLogWriter < PumaTest
   end
 
   def test_debug_writes_to_stdout_if_env_is_present
-    original_debug, ENV["PUMA_DEBUG"] = ENV["PUMA_DEBUG"], "1"
-
-    out, _ = capture_io do
-      Puma::LogWriter.stdio.debug("ready")
+    with_temp_env({ "PUMA_DEBUG" => "1" }) do
+      out, _ = capture_io { Puma::LogWriter.stdio.debug("ready") }
+      assert_equal "% ready\n", out
     end
-
-    assert_equal "% ready\n", out
-  ensure
-    ENV["PUMA_DEBUG"] = original_debug
   end
 
   def test_debug_not_write_to_stdout_if_env_is_not_present
@@ -76,6 +71,13 @@ class TestLogWriter < PumaTest
     end
 
     assert_empty out
+  end
+
+  def test_debug_writes_to_stdout_with_block_if_env_is_present
+    with_temp_env({ "PUMA_DEBUG" => "1" }) do
+      out, _ = capture_io { Puma::LogWriter.stdio.debug { "ready" } }
+      assert_equal "% ready\n", out
+    end
   end
 
   def test_error_writes_to_stderr_and_exits
@@ -135,7 +137,7 @@ class TestLogWriter < PumaTest
     path = "/"
     params = "a"*1024*10
 
-    sock << "GET #{path}?a=#{params} HTTP/1.1\r\nConnection: close\r\n\r\n"
+    sock << "GET #{path}?a=#{params} HTTP/1.1\r\nHost: test.com\r\nConnection: close\r\n\r\n"
     sock.read
     sleep 0.1 # important so that the previous data is sent as a packet
     assert_match %r!HTTP parse error, malformed request!, log_writer.stderr.string

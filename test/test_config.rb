@@ -20,7 +20,7 @@ class TestConfigFile < PumaTest
   def test_app_from_rackup
     if Rack.release >= '3'
       fn = "test/rackup/hello-bind_rack3.ru"
-      bind = "tcp://0.0.0.0:9292"
+      bind = Puma::Configuration.default_tcp_bind
     else
       fn = "test/rackup/hello-bind.ru"
       bind = "tcp://127.0.0.1:9292"
@@ -442,6 +442,18 @@ class TestConfigFile < PumaTest
     assert_equal 150, conf.options[:worker_shutdown_timeout]
   end
 
+  def test_worker_check_interval_accepts_float
+    conf = Puma::Configuration.new { |c| c.worker_check_interval 0.1 }
+    conf.clamp
+    assert_equal 0.1, conf.options[:worker_check_interval]
+  end
+
+  def test_worker_check_interval_accepts_float_string
+    conf = Puma::Configuration.new { |c| c.worker_check_interval "0.5" }
+    conf.clamp
+    assert_equal 0.5, conf.options[:worker_check_interval]
+  end
+
   def test_config_files_max_keep_alive_infinity
     conf = Puma::Configuration.new(config_files: ['test/config/max_keep_alive_infinity.rb']) do
     end
@@ -474,6 +486,117 @@ class TestConfigFile < PumaTest
     assert_equal conf.options[:raise_exception_on_sigterm], false
     conf.options[:raise_exception_on_sigterm] = true
     assert_equal conf.options[:raise_exception_on_sigterm], true
+  end
+
+  def test_single_without_block_raises_error
+    conf = Puma::Configuration.new do |c|
+      assert_raises(ArgumentError, "`single` must be called with a block") do
+        c.single
+      end
+    end
+    conf.clamp
+  end
+
+  def test_cluster_without_block_raises_error
+    conf = Puma::Configuration.new do |c|
+      assert_raises(ArgumentError, "`cluster` must be called with a block") do
+        c.cluster
+      end
+    end
+    conf.clamp
+  end
+
+  def test_run_mode_hooks_with_unspecified_workers
+    evals = []
+    conf = Puma::Configuration.new do |c|
+      c.single { evals << :single }
+      c.cluster { evals << :cluster }
+    end
+    conf.clamp
+    assert_equal [:single], evals
+  end
+
+  def test_run_mode_hooks_with_zero_workers
+    evals = []
+    conf = Puma::Configuration.new do |c|
+      c.workers 0
+      c.single { evals << :single }
+      c.cluster { evals << :cluster }
+    end
+    conf.clamp
+    assert_equal [:single], evals
+  end
+
+  def test_run_mode_hooks_with_positive_workers
+    evals = []
+    conf = Puma::Configuration.new do |c|
+      c.workers 2
+      c.single { evals << :single }
+      c.cluster { evals << :cluster }
+    end
+    conf.clamp
+    assert_equal [:cluster], evals
+  end
+
+  def test_run_mode_hooks_with_positive_workers_after_hooks
+    evals = []
+    conf = Puma::Configuration.new do |c|
+      c.single { evals << :single }
+      c.cluster { evals << :cluster }
+      c.workers 2
+    end
+    conf.clamp
+    assert_equal [:cluster], evals
+  end
+
+  def test_run_mode_hooks_with_workers_overwritten
+    evals = []
+    conf = Puma::Configuration.new do |c|
+      c.workers 2
+      c.single { evals << :single }
+      c.cluster { evals << :cluster }
+      c.workers 0
+    end
+    conf.clamp
+    assert_equal [:single], evals
+  end
+
+  def test_run_mode_hooks_with_workers_overwritten_in_hook
+    error = assert_raises RuntimeError do
+      conf = Puma::Configuration.new do |c|
+        c.workers 2
+        c.cluster { c.workers 0 }
+      end
+      conf.clamp
+    end
+    assert_equal "Cannot change the number of workers inside a cluster configuration hook", error.message
+  end
+
+  def test_run_mode_hooks_with_workers_duplicated_in_hook
+    evals = []
+    conf = Puma::Configuration.new do |c|
+      c.workers 2
+      c.single { evals << :single }
+      c.cluster do
+        c.workers 2
+        evals << :cluster
+      end
+    end
+    conf.clamp
+    assert_equal [:cluster], evals
+  end
+
+  def test_run_mode_hooks_with_multiple_hooks
+    evals = []
+    conf = Puma::Configuration.new do |c|
+      c.workers 2
+      c.single { evals << :single_1 }
+      c.cluster { evals << :cluster_1 }
+      c.single { evals << :single_2 }
+      c.cluster { evals << :cluster_2 }
+    end
+    conf.clamp
+    assert_equal [:cluster_1, :cluster_2], evals
   end
 
   def test_run_hooks_before_restart_hook
@@ -605,6 +728,20 @@ class TestConfigFile < PumaTest
     assert_equal true, conf.options[:silence_fork_callback_warning]
   end
 
+  def test_allow_underscore_headers
+    conf = Puma::Configuration.new
+    conf.clamp
+
+    assert_equal true, conf.options.default_options[:allow_underscore_headers]
+
+    conf = Puma::Configuration.new do |c|
+      c.allow_underscore_headers false
+    end
+    conf.clamp
+
+    assert_equal false, conf.final_options[:allow_underscore_headers]
+  end
+
   def test_http_content_length_limit
     conf = Puma::Configuration.new
     conf.clamp
@@ -632,6 +769,18 @@ class TestConfigFile < PumaTest
     conf.clamp
 
     assert_kind_of Puma::UserFileDefaultOptions, conf.options
+  end
+
+  def test_clamp_warns_if_called_twice
+    conf = Puma::Configuration.new
+    conf.clamp
+    _, err = capture_io { conf.clamp }
+    assert_match(/calling clamp multiple times is deprecated and will raise in Puma v9/, err)
+  end
+
+  def test_double_clamp_is_removed_in_v9
+    refute_operator Gem::Version.new(Puma::Const::PUMA_VERSION), :>=, Gem::Version.new("9"),
+      "Replace the deprecation warning in Configuration#clamp with a raise"
   end
 
   def test_config_files_raises_not_loaded_error_when_not_loaded
@@ -758,20 +907,64 @@ class TestConfigFileSingle < PumaTest
 
     assert_equal "Custom logging: test\n", out
   end
+
+  def test_defaults_to_ipv4_when_non_loopback_ipv6_is_unavailable
+    Socket.stub(:getifaddrs, []) do
+      conf = Puma::Configuration.new
+      conf.clamp
+
+      assert_equal '0.0.0.0', conf.options.default_options[:tcp_host]
+      assert_equal ['tcp://0.0.0.0:9292'], conf.options[:binds]
+    end
+  end
+
+  def test_defaults_to_ipv6_when_non_loopback_ipv6_is_available
+    ipv6_addr = Object.new
+    ipv6_addr.define_singleton_method(:ipv6?) { true }
+    ipv6_addr.define_singleton_method(:ipv6_loopback?) { false }
+
+    ifaddr = Struct.new(:addr).new(ipv6_addr)
+
+    Socket.stub(:getifaddrs, [ifaddr]) do
+      conf = Puma::Configuration.new
+      conf.clamp
+
+      assert_equal '::', conf.options.default_options[:tcp_host]
+      assert_equal ['tcp://[::]:9292'], conf.options[:binds]
+    end
+  end
+
+  def test_rewrites_unspecified_ipv6_bind_to_ipv4_and_logs_warning_when_ipv6_is_unavailable
+    Socket.stub(:getifaddrs, []) do
+      conf = Puma::Configuration.new do |config|
+        config.bind 'tcp://[::]:9292'
+      end
+
+      _out, err = capture_io do
+        conf.clamp
+      end
+
+      assert_equal ['tcp://0.0.0.0:9292'], conf.options[:binds]
+      assert_match(/WARNING: IPv6 bind requested/, err)
+    end
+  end
 end
 
 # Thread unsafe modification of ENV
 class TestEnvModifificationConfig < PumaTest
   def test_double_bind_port
     port = (rand(10_000) + 30_000).to_s
+    host = Puma::Configuration.default_tcp_host
+    host_uri = host.include?(':') ? "[#{host}]" : host
     env = { "PORT" => port }
-    conf = Puma::Configuration.new({}, {}, env)  do |user_config, file_config, default_config|
-      user_config.bind "tcp://#{Puma::Configuration::DEFAULTS[:tcp_host]}:#{port}"
+
+    conf = Puma::Configuration.new({}, {}, env) do |user_config, file_config, default_config|
+      user_config.bind "tcp://#{host_uri}:#{port}"
       file_config.load "test/config/app.rb"
     end
     conf.clamp
 
-    assert_equal ["tcp://0.0.0.0:#{port}"], conf.options[:binds]
+    assert_equal ["tcp://#{host_uri}:#{port}"], conf.options[:binds]
   end
 end
 
@@ -897,6 +1090,110 @@ class TestConfigEnvVariables < PumaTest
     conf.clamp
     assert_equal preload, conf.options.default_options[:preload_app]
   end
+
+  def test_run_mode_hooks_with_unspecified_workers
+    evals = []
+    conf = Puma::Configuration.new do |c|
+      c.single { evals << :single }
+      c.cluster { evals << :cluster }
+    end
+    conf.clamp
+    assert_equal [:single], evals
+  end
+
+  def test_run_mode_hooks_with_blank_workers
+    evals = []
+    env = { "WEB_CONCURRENCY" => "" }
+    conf = Puma::Configuration.new({}, {}, env) do |c|
+      c.single { evals << :single }
+      c.cluster { evals << :cluster }
+    end
+    conf.clamp
+    assert_equal [:single], evals
+  end
+
+  def test_run_mode_hooks_with_zero_workers
+    evals = []
+    env = { "WEB_CONCURRENCY" => "0" }
+    conf = Puma::Configuration.new({}, {}, env) do |c|
+      c.single { evals << :single }
+      c.cluster { evals << :cluster }
+    end
+    conf.clamp
+    assert_equal [:single], evals
+  end
+
+  def test_run_mode_hooks_with_positive_workers
+    evals = []
+    env = { "WEB_CONCURRENCY" => "2" }
+    conf = Puma::Configuration.new({}, {}, env) do |c|
+      c.single { evals << :single }
+      c.cluster { evals << :cluster }
+    end
+    conf.clamp
+    assert_equal [:cluster], evals
+  end
+
+  def test_run_mode_hooks_with_positive_workers_after_hooks
+    evals = []
+    conf = Puma::Configuration.new do |c, _, d|
+      c.single { evals << :single }
+      c.cluster { evals << :cluster }
+      d.workers 2
+    end
+    conf.clamp
+    assert_equal [:cluster], evals
+  end
+
+  def test_run_mode_hooks_with_workers_overwritten
+    evals = []
+    env = { "WEB_CONCURRENCY" => "2" }
+    conf = Puma::Configuration.new({}, {}, env) do |c, _, d|
+      c.single { evals << :single }
+      c.cluster { evals << :cluster }
+      d.workers 0
+    end
+    conf.clamp
+    assert_equal [:single], evals
+  end
+
+  def test_run_mode_hooks_with_workers_overwritten_in_hook
+    error = assert_raises RuntimeError do
+      env = { "WEB_CONCURRENCY" => "2" }
+      conf = Puma::Configuration.new({}, {}, env) do |c, _, d|
+        c.cluster { d.workers 0 }
+      end
+      conf.clamp
+    end
+    assert_equal "Cannot change the number of workers inside a cluster configuration hook", error.message
+  end
+
+  def test_run_mode_hooks_with_workers_duplicated_in_hook
+    evals = []
+    env = { "WEB_CONCURRENCY" => "2" }
+    conf = Puma::Configuration.new({}, {}, env) do |c, _, d|
+      c.single { evals << :single }
+      c.cluster do
+        d.workers 2
+        evals << :cluster
+      end
+    end
+    conf.clamp
+    assert_equal [:cluster], evals
+  end
+
+  def test_run_mode_hooks_with_multiple_hooks
+    evals = []
+    env = { "WEB_CONCURRENCY" => "2" }
+    conf = Puma::Configuration.new({}, {}, env) do |c|
+      c.single { evals << :single_1 }
+      c.cluster { evals << :cluster_1 }
+      c.single { evals << :single_2 }
+      c.cluster { evals << :cluster_2 }
+    end
+    conf.clamp
+    assert_equal [:cluster_1, :cluster_2], evals
+  end
 end
 
 class TestConfigFileWithFakeEnv < PumaTest
@@ -972,34 +1269,46 @@ class TestConfigFileWithFakeEnv < PumaTest
 
   def test_on_booted_deprecated_alias_works
     ran = false
-    conf = Puma::Configuration.new do |c|
-      c.on_booted { ran = true }
-    end
-    conf.clamp
+    err = capture_io do
+      conf = Puma::Configuration.new do |c|
+        c.on_booted { ran = true }
+      end
+      conf.clamp
 
-    conf.events.fire_after_booted!
+      conf.events.fire_after_booted!
+    end.last
+
+    assert_match(/Use 'after_booted', 'on_booted' is deprecated and will be removed in Puma v9/, err)
     assert ran, "on_booted callback should have run"
   end
 
   def test_on_restart_deprecated_alias_works
     ran = false
-    conf = Puma::Configuration.new do |c|
-      c.on_restart { ran = true }
-    end
-    conf.clamp
+    err = capture_io do
+      conf = Puma::Configuration.new do |c|
+        c.on_restart { ran = true }
+      end
+      conf.clamp
 
-    conf.run_hooks(:before_restart, 'ARG', Puma::LogWriter.strings)
+      conf.run_hooks(:before_restart, 'ARG', Puma::LogWriter.strings)
+    end.last
+
+    assert_match(/Use 'before_restart', 'on_restart' is deprecated and will be removed in Puma v9/, err)
     assert ran, "on_restart callback should have run"
   end
 
   def test_on_stopped_deprecated_alias_works
     ran = false
-    conf = Puma::Configuration.new do |c|
-      c.on_stopped { ran = true }
-    end
-    conf.clamp
+    err = capture_io do
+      conf = Puma::Configuration.new do |c|
+        c.on_stopped { ran = true }
+      end
+      conf.clamp
 
-    conf.events.fire_after_stopped!
+      conf.events.fire_after_stopped!
+    end.last
+
+    assert_match(/Use 'after_stopped', 'on_stopped' is deprecated and will be removed in Puma v9/, err)
     assert ran, "on_stopped callback should have run"
   end
 end

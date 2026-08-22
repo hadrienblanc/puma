@@ -224,9 +224,26 @@ There's no need to update the changelog ([`History.md`](History.md)); that is do
 
 Puma uses [GitHub Actions](https://docs.github.com/en/actions) for CI testing. Please consider running the workflows in your fork before creating a PR. It is possible to enable GitHub Actions on your fork in the repositories' `Actions` tab.
 
+CI runs against the latest patch release of each supported Ruby minor version. When reporting bugs or reproducing issues, please use the latest patch release for your Ruby minor version so your environment matches CI coverage.
+
+If changes are suggested, and you agree with them, please use a separate commit
+for them.  We can always squash commits when merging.
+
+## Pull requests - bug fixes
+
+If your PR is a 'bug fix', please consider having it be at least two commits.
+
+The first commit(s) should be the tests, which should fail when run on main.
+The second set of commits (maybe a single one) should be the fixes.
+
+This allows maintainers to check out the tests commit and run them, verifying that
+the bug exists.
+
 ## Backports
 
 Puma does not have a backport "policy" - maintainers will not consistently backport bugfixes to previous minor or major versions (we do treat security differently, see [`SECURITY.md`](SECURITY.md).
+
+For Ruby patch-level bugs, we may add targeted workarounds. When we do, we keep those workarounds in place for the lifetime of the affected Ruby minor series, even if a later patch release fixes the underlying issue.
 
 As a contributor, you may make pull requests against `-stable` branches to backport fixes, and maintainers will release them once they're merged. For example, if you'd like to make a backport for 4.3.x, you can make a pull request against `4-3-stable`. If there is no appropriate branch for the release you'd like to backport against, please just open an issue and we'll make one for you.
 
